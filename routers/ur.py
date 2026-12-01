@@ -113,8 +113,9 @@ def calculate_phase_fpy(
     phase_id: str,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
-) -> float:
-    
+) -> Optional[float]:
+    """FPY w procentach; None, gdy w okresie nie było żadnego pierwszego testu (brak danych, a nie 0%)."""
+
     date_filter = ""
     params: Dict[str, Any] = {"phase_id": phase_id}
 
@@ -142,20 +143,37 @@ def calculate_phase_fpy(
 
     row = db.execute(sql_query, params).mappings().first()
     if not row:
-        return 0.0
+        return None
 
     total_first_tests = row["total_first_tests"] or 0
     total_first_passes = row["total_first_passes"] or 0
 
     if total_first_tests == 0:
-        return 0.0
+        return None
 
     return round((total_first_passes / total_first_tests) * 100.0, 2)
 
 
-def get_phase_traceability_data(db: Session, phase_id: str) -> List[Dict[str, Any]]:
-    sql_query = text("""
-        SELECT TOP (100)
+def get_phase_traceability_data(
+    db: Session,
+    phase_id: str,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """Ostatnie sztuki fazy (najnowsze pierwsze), opcjonalnie tylko z okresu [start_date, end_date)."""
+    date_filter = ""
+    params: Dict[str, Any] = {"phase_id": phase_id}
+    if start_date:
+        date_filter += " AND b.[BoardStart] >= :start_date"
+        params["start_date"] = start_date
+    if end_date:
+        date_filter += " AND b.[BoardStart] < :end_date"
+        params["end_date"] = end_date
+
+    top = max(1, int(limit))
+    sql_query = text(f"""
+        SELECT TOP ({top})
             bt.[Board],
             bt.[BoardStart],
             bt.[AssemblyFormID],
@@ -173,33 +191,37 @@ def get_phase_traceability_data(db: Session, phase_id: str) -> List[Dict[str, An
             WHERE pm.[PhaseId] = :phase_id
         ) AS pm
         CROSS APPLY (
-            SELECT TOP (100) *
+            SELECT TOP ({top}) *
             FROM [Eclipse].[dbo].[BoardTraceability] AS b
-            WHERE b.[AssemblyFormID] = pm.[AssemblyFormID]
+            WHERE b.[AssemblyFormID] = pm.[AssemblyFormID] {date_filter}
             ORDER BY b.[BoardStart] DESC
         ) AS bt
         ORDER BY bt.[BoardStart] DESC;
     """)
 
-    result = db.execute(sql_query, {"phase_id": phase_id})
+    result = db.execute(sql_query, params)
     return [clean_row_data(dict(row)) for row in result.mappings().all()]
 
 
 @router.get("/v2/get_all_ur_breakdown_info/{phase_id}")
 def get_all_ur_breakdown_info(
     phase_id: str,
-    start_date: Optional[datetime] = Query(None, description="Data startu do wyliczenia FPY"),
-    end_date: Optional[datetime] = Query(None, description="Data końca do wyliczenia FPY"),
+    start_date: Optional[datetime] = Query(None, description="Początek okresu (FPY i lista sztuk)"),
+    end_date: Optional[datetime] = Query(None, description="Koniec okresu (FPY i lista sztuk)"),
+    pieces_limit: int = Query(35, ge=1, le=500, description="Ile ostatnich sztuk z okresu zwrócić"),
     db: Session = Depends(get_eclipse_db),
 ):
-    last_100 = get_phase_traceability_data(db, phase_id)
-
-    if not last_100:
+    # Kod referencji z ostatniej sztuki w ogóle – widoczny także, gdy w wybranym okresie nic nie testowano
+    latest = get_phase_traceability_data(db, phase_id, limit=1)
+    if not latest:
         raise HTTPException(
             status_code=404, detail="Brak danych dla podanego phase_id"
         )
 
-    current_internal_code = last_100[0]["InternalCode"]
+    # Sztuki z tego samego okresu co FPY i lista błędów (filtr na górze kokpitu)
+    pieces = get_phase_traceability_data(
+        db, phase_id, start_date=start_date, end_date=end_date, limit=pieces_limit
+    )
 
     fpy = calculate_phase_fpy(
         db=db,
@@ -209,10 +231,11 @@ def get_all_ur_breakdown_info(
     )
 
     return {
-        "current_internal_code": current_internal_code,
+        "current_internal_code": latest[0]["InternalCode"],
         "fpy": fpy,
-        "last_35_test": last_100[:35],
-        "total_fetched": len(last_100),
+        # nazwa pola zostaje dla zgodności – to sztuki z okresu, maks. pieces_limit
+        "last_35_test": pieces,
+        "total_fetched": len(pieces),
     }
 
 
