@@ -162,16 +162,48 @@ def get_phase_traceability_data(
     limit: int = 100,
 ) -> List[Dict[str, Any]]:
     """Ostatnie sztuki fazy (najnowsze pierwsze), opcjonalnie tylko z okresu [start_date, end_date)."""
-    date_filter = ""
-    params: Dict[str, Any] = {"phase_id": phase_id}
-    if start_date:
-        date_filter += " AND b.[BoardStart] >= :start_date"
-        params["start_date"] = start_date
-    if end_date:
-        date_filter += " AND b.[BoardStart] < :end_date"
-        params["end_date"] = end_date
-
     top = max(1, int(limit))
+    params: Dict[str, Any] = {"phase_id": phase_id}
+
+    if start_date or end_date:
+        # Z okresem: najpierw zakres BoardStart (indeks po dacie), potem TOP – jak w calculate_phase_fpy.
+        # Filtr dat wewnątrz CROSS APPLY (TOP per formularz) wymuszał skan tabeli: ~60 s zamiast ułamka sekundy.
+        date_filter = ""
+        if start_date:
+            date_filter += " AND b.[BoardStart] >= :start_date"
+            params["start_date"] = start_date
+        if end_date:
+            date_filter += " AND b.[BoardStart] < :end_date"
+            params["end_date"] = end_date
+
+        sql_query = text(f"""
+            WITH PhaseForms AS (
+                SELECT DISTINCT
+                    pm.[AssemblyFormID],
+                    ps.[InternalCode]
+                FROM [Eclipse].[dbo].[ProcessesMatrix] AS pm
+                INNER JOIN [Eclipse].[dbo].[ProcessesSteps] AS ps
+                    ON pm.[ProcessStepID] = ps.[ProcessStepID]
+                WHERE pm.[PhaseId] = :phase_id
+            )
+            SELECT TOP ({top})
+                b.[Board],
+                b.[BoardStart],
+                b.[AssemblyFormID],
+                b.[Result],
+                b.[FT],
+                b.[FP],
+                pf.[InternalCode]
+            FROM [Eclipse].[dbo].[BoardTraceability] AS b
+            INNER JOIN PhaseForms AS pf
+                ON b.[AssemblyFormID] = pf.[AssemblyFormID]
+            WHERE 1 = 1 {date_filter}
+            ORDER BY b.[BoardStart] DESC;
+        """)
+        result = db.execute(sql_query, params)
+        return [clean_row_data(dict(row)) for row in result.mappings().all()]
+
+    # Bez okresu: ostatnie sztuki każdego formularza (TOP per formularz po indeksie formularza)
     sql_query = text(f"""
         SELECT TOP ({top})
             bt.[Board],
@@ -193,7 +225,7 @@ def get_phase_traceability_data(
         CROSS APPLY (
             SELECT TOP ({top}) *
             FROM [Eclipse].[dbo].[BoardTraceability] AS b
-            WHERE b.[AssemblyFormID] = pm.[AssemblyFormID] {date_filter}
+            WHERE b.[AssemblyFormID] = pm.[AssemblyFormID]
             ORDER BY b.[BoardStart] DESC
         ) AS bt
         ORDER BY bt.[BoardStart] DESC;
